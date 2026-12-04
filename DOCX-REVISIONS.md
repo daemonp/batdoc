@@ -1,14 +1,14 @@
 # DOCX tracked changes — read path
 
 Status: approved for implementation (read path only)
-Date: 2026-12-04
+Date: 2024-01-15
 Driver: an LLM needs to see what changed, who changed it, and when, inside a legal DOCX, without losing the surrounding prose.
 
 ## 1. Problem
 
 `batdoc` prints a DOCX as if every tracked change were already accepted.
 
-`word/document.xml` stores revisions as `w:ins` and `w:del` (and moves as `w:moveTo` and `w:moveFrom`). Each element carries `w:author` and `w:date`. Inserted text is a normal `w:t`. Deleted text is `w:delText`. The paragraph walker ignores the revision wrappers. The run parser reads `w:t` and never reads `w:delText`. Insertions survive as ordinary text. Deletions disappear. The author and the time are dropped.
+`word/document.xml` stores revisions as `w:ins` and `w:del` (and moves as `w:moveTo` and `w:moveFrom`). Each element carries `w:author` and `w:date`. Inserted text is a normal `w:t`, and so is `w:moveFrom` text (MoveFromRun uses `w:t`); only `w:del` stores its text as `w:delText`. The paragraph walker ignores the revision wrappers. The run parser reads `w:t` and never reads `w:delText`. Insertions survive as ordinary text. Deletions disappear. The author and the time are dropped.
 
 Comments already print at the end of the document, grouped by author. This spec does not change that.
 
@@ -33,12 +33,12 @@ A replacement is the deletion and the insertion next to each other. Do not inven
 Rules:
 
 - `w:ins` and `w:moveTo` render as `<ins>`. `w:del` and `w:moveFrom` render as `<del>`.
-- `datetime` is the `w:date` value, unchanged. Omit the attribute when `w:date` is missing.
+- `datetime` is the `w:date` value, unchanged. Omit the attribute when `w:date` is missing or empty.
 - `data-author` is the `w:author` value. Omit the attribute when `w:author` is missing or empty.
 - Still emit the tag when both attributes are missing.
 - Do not emit `w:id`.
-- Escape text content with `&amp;`, `&lt;`, and `&gt;`. Escape attribute values with those plus `&quot;`.
-- An empty revision emits nothing.
+- Escape text content with `&amp;`, `&lt;`, and `&gt;`. Escape attribute values with those plus `&quot;`. Attribute values also escape newline, carriage return, and tab as the numeric character references `&#10;`, `&#13;`, and `&#9;`, so they cannot break out of the quoted attribute.
+- An empty revision (no characters) emits nothing; a whitespace-only revision still gets its tag.
 - The same tags are used in markdown and in plain text. One dialect.
 - Bold, italic, and hyperlinks stay markdown, inside the tag: `<ins datetime="..." data-author="...">**bold**</ins>`, `<ins ...>[label](https://example.com)</ins>`.
 - A revision boundary splits markdown grouping. A bold inserted word must not merge with a neighboring bold run into one `**` pair that swallows the tag. A hyperlink groups only across runs that share the same URL and the same revision.
@@ -52,7 +52,7 @@ Rules:
 
 The block walker (`parse_block_children`) and the paragraph walker both have to see the open wrapper. A stack of `{ kind, author, date }` pushed on the start tag and popped on the end tag is the context for every run parsed inside it. The innermost open wrapper wins.
 
-Inside `w:del` and `w:moveFrom`, the visible text is `w:delText`. Inside `w:ins` and `w:moveTo`, it is `w:t`. Do not also treat a `w:t` inside a deletion as a second copy.
+`w:del` stores its text as `w:delText`; `w:ins`, `w:moveTo`, and `w:moveFrom` use `w:t`. With `revisions` on, a deletion context reads both `w:t` and `w:delText` — Word writes only one for a given text, so there is no second copy. With `revisions` off, behavior stays today's: read every `w:t`, ignore `w:delText`.
 
 With `revisions` off, behavior is exactly today's: read `w:t`, ignore `w:delText`, ignore authors. Do not pay for the tags.
 

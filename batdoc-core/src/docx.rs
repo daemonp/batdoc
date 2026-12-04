@@ -1513,8 +1513,9 @@ fn parse_comments_reader<R: BufRead>(
 ///
 /// Tracked-change wrappers (`w:ins`/`w:del`/`w:moveTo`/`w:moveFrom`) that
 /// open and close inside the paragraph are pushed onto `tracked`, and every run
-/// records the innermost open wrapper. Inside a deletion only `w:delText` is
-/// read; inside an insertion (and outside any wrapper) only `w:t` is.
+/// records the innermost open wrapper. Inside a deletion context both `w:t`
+/// and `w:delText` are read (`w:del` uses `w:delText`, `w:moveFrom` uses
+/// `w:t`); outside a deletion only `w:t` is.
 fn parse_paragraph<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -1730,9 +1731,9 @@ fn push_note_marker(
 /// and returned as a `Block::Image`.
 ///
 /// `revision` is the innermost open tracked-change wrapper, if any. Inside a
-/// deletion only `w:delText` carries visible text; a `w:t` there is ignored.
-/// Outside any wrapper (and inside an insertion) `w:t` is read and
-/// `w:delText` ignored.
+/// deletion context both `w:t` and `w:delText` are read: `w:del` carries
+/// `w:delText`, but `w:moveFrom` carries ordinary `w:t` runs (ECMA-376
+/// MoveFromRun). `w:delText` outside a deletion is ignored.
 #[allow(clippy::too_many_lines)]
 fn parse_run<R: BufRead>(
     reader: &mut Reader<R>,
@@ -1778,7 +1779,7 @@ fn parse_run<R: BufRead>(
                 let name = e.local_name();
                 match name.as_ref() {
                     b"rPr" => start_rpr = true,
-                    b"t" if !in_del => start_t = true,
+                    b"t" => start_t = true,
                     b"delText" if in_del => start_t = true,
                     b"drawing" if !image_rels.is_empty() => start_drawing = true,
                     b"footnoteReference" | b"endnoteReference" => {
@@ -2273,9 +2274,9 @@ fn render_runs_plain(runs: &[Run]) -> String {
         }
         let inner: String = runs[start..i].iter().map(run_plain_text).collect();
         match &revision {
-            Some(rev) if !inner.trim().is_empty() => {
+            Some(rev) if !inner.is_empty() => {
                 push_revision_open(&mut out, rev);
-                out.push_str(&escape_revision_text(&inner));
+                out.push_str(&markup::escape_html_text(&inner));
                 push_revision_close(&mut out, rev);
             }
             _ => out.push_str(&inner),
@@ -2287,14 +2288,14 @@ fn render_runs_plain(runs: &[Run]) -> String {
 /// Append the open tag of a tracked-change wrapper: `<ins …>` or `<del …>`.
 ///
 /// `datetime` carries the wrapper's `w:date` and `data-author` its
-/// `w:author`; each attribute is omitted when absent (`data-author` also
-/// when empty). Attribute values are escaped for HTML.
+/// `w:author`; each attribute is omitted when absent or empty. Attribute
+/// values are escaped for HTML.
 fn push_revision_open(out: &mut String, rev: &Revision) {
     out.push_str(match rev.kind {
         RevisionKind::Ins => "<ins",
         RevisionKind::Del => "<del",
     });
-    if let Some(date) = &rev.date {
+    if let Some(date) = rev.date.as_deref().filter(|date| !date.is_empty()) {
         out.push_str(" datetime=\"");
         out.push_str(&escape_revision_attr(date));
         out.push('"');
@@ -2317,21 +2318,9 @@ fn push_revision_close(out: &mut String, rev: &Revision) {
     });
 }
 
-/// Escape `&`, `<`, and `>` for HTML text content.
-fn escape_revision_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Escape an HTML attribute value: `&`, `<`, `>`, and `"`.
+/// Escape an HTML attribute value: `&`, `<`, `>`, and `"`, plus the control
+/// characters that would otherwise break out of the quoted attribute:
+/// newline, carriage return, and tab as numeric character references.
 fn escape_revision_attr(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -2340,6 +2329,9 @@ fn escape_revision_attr(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
             _ => out.push(c),
         }
     }
@@ -2540,7 +2532,7 @@ fn render_runs_markdown(runs: &[Run]) -> String {
         }
         let inner = render_run_group_markdown(&runs[start..i]);
         match &revision {
-            Some(rev) if !inner.trim().is_empty() => {
+            Some(rev) if !inner.is_empty() => {
                 push_revision_open(&mut out, rev);
                 out.push_str(&inner);
                 push_revision_close(&mut out, rev);
@@ -4457,8 +4449,8 @@ mod tests {
     fn extract_revisions_off_keeps_ins_text_and_drops_deltext() {
         let body = concat!(
             r#"<w:p><w:r><w:t>Keep </w:t></w:r>"#,
-            r#"<w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>added</w:t></w:r></w:ins>"#,
-            r#"<w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>removed</w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="1" w:author="A" w:date="D"><w:r><w:t>added</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="A" w:date="D"><w:r><w:delText>removed</w:delText></w:r></w:del>"#,
             r#"<w:r><w:t> tail</w:t></w:r></w:p>"#,
         );
         let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
@@ -4506,7 +4498,7 @@ mod tests {
             r#"<w:ins w:id="1"><w:r><w:t>no attrs</w:t></w:r></w:ins>"#,
             r#"<w:del w:id="2" w:author="Alice"><w:r><w:delText>author only</w:delText></w:r></w:del>"#,
             r#"<w:ins w:id="3" w:date="2024-01-15T09:00:00Z"><w:r><w:t>date only</w:t></w:r></w:ins>"#,
-            r#"<w:del w:id="4" w:author="Tom &amp; &quot;Danger&quot;" w:date="2024-01-15T09:00:00Z"><w:r><w:delText>quoted</w:delText></w:r></w:del>"#,
+            r#"<w:del w:id="4" w:author="Ada &amp; &quot;Danger&quot;" w:date="2024-01-15T09:00:00Z"><w:r><w:delText>quoted</w:delText></w:r></w:del>"#,
             r#"</w:p>"#,
         );
         let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
@@ -4514,7 +4506,7 @@ mod tests {
             "<ins>no attrs</ins>",
             r#"<del data-author="Alice">author only</del>"#,
             r#"<ins datetime="2024-01-15T09:00:00Z">date only</ins>"#,
-            r#"<del datetime="2024-01-15T09:00:00Z" data-author="Tom &amp; &quot;Danger&quot;">quoted</del>"#,
+            r#"<del datetime="2024-01-15T09:00:00Z" data-author="Ada &amp; &quot;Danger&quot;">quoted</del>"#,
         );
         assert_eq!(
             extract_markdown(&data, revision_opts()).unwrap(),
@@ -4626,9 +4618,11 @@ mod tests {
 
     #[test]
     fn extract_revisions_move_from_and_move_to() {
+        // Word writes `w:t` inside `w:moveFrom` (MoveFromRun, ECMA-376
+        // §17.13.5.22), not `w:delText`.
         let body = concat!(
             r#"<w:p>"#,
-            r#"<w:moveFrom w:id="1" w:author="A" w:date="D"><w:r><w:delText>moved away</w:delText></w:r></w:moveFrom>"#,
+            r#"<w:moveFrom w:id="1" w:author="A" w:date="D"><w:r><w:t>moved away</w:t></w:r></w:moveFrom>"#,
             r#"<w:moveTo w:id="2" w:author="A" w:date="D"><w:r><w:t>moved here</w:t></w:r></w:moveTo>"#,
             r#"</w:p>"#,
         );
@@ -4637,10 +4631,107 @@ mod tests {
             extract_markdown(&data, revision_opts()).unwrap(),
             "<del datetime=\"D\" data-author=\"A\">moved away</del><ins datetime=\"D\" data-author=\"A\">moved here</ins>\n\n"
         );
-        // Default: only the moveTo text survives (it is `w:t`).
+        // Default: both texts are `w:t`, so both survive concatenated.
         assert_eq!(
             extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
-            "moved here\n\n"
+            "moved awaymoved here\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_wt_inside_del_is_read() {
+        // Word writes `w:delText` inside `w:del`, but a non-conformant
+        // `w:t` there must not vanish when revisions are on.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>before </w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:t>gone</w:t></w:r></w:del>"#,
+            r#"<w:r><w:t> after</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "before <del datetime=\"D\" data-author=\"A\">gone</del> after\n\n"
+        );
+        // Accept-all (pre-existing behavior): every `w:t` is read, so the
+        // deletion's text survives without a tag.
+        assert_eq!(
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
+            "before gone after\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_whitespace_only_del_keeps_its_tag() {
+        // An empty revision means no characters. A preserved space is a
+        // character, so the tag stays and the space stays inside it.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>foo</w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:delText xml:space="preserve"> </w:delText></w:r></w:del>"#,
+            r#"<w:r><w:t>bar</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "foo<del datetime=\"D\" data-author=\"A\"> </del>bar\n\n"
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            "foo<del datetime=\"D\" data-author=\"A\"> </del>bar\n"
+        );
+        assert_eq!(
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
+            "foobar\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_deleted_br_stays_inside_del() {
+        // A deleted `w:br` is a newline character inside the deletion; it
+        // must render inside `<del>`, not as a bare break between words.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>above</w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:br/></w:r></w:del>"#,
+            r#"<w:r><w:t>below</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "above<del datetime=\"D\" data-author=\"A\">\n</del>below\n\n"
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            "above<del datetime=\"D\" data-author=\"A\">\n</del>below\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_empty_date_omits_datetime() {
+        let body = r#"<w:p><w:ins w:id="1" w:author="A" w:date=""><w:r><w:t>added</w:t></w:r></w:ins></w:p>"#;
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "<ins data-author=\"A\">added</ins>\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_author_newlines_stay_inside_the_attribute() {
+        // A newline in `w:author` must not break out of the quoted
+        // attribute, where the next line would become live markdown (and
+        // bypass `safe_link_url`).
+        let body = concat!(
+            r#"<w:p><w:ins w:id="1" w:author="x&#10;&#10;[click](javascript:alert(1))" w:date="D">"#,
+            r#"<w:r><w:t>added</w:t></w:r></w:ins></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let md = extract_markdown(&data, revision_opts()).unwrap();
+        assert_eq!(
+            md,
+            "<ins datetime=\"D\" data-author=\"x&#10;&#10;[click](javascript:alert(1))\">added</ins>\n\n"
+        );
+        assert!(
+            !md.contains("\n\n[click]"),
+            "author broke out of the attribute: {md:?}"
         );
     }
 
