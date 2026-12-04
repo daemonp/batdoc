@@ -58,6 +58,120 @@ enum NoteMarker {
     Endnote(usize),  // display_index
 }
 
+/// The kind of a tracked-change wrapper: `w:ins`/`w:moveTo` insert,
+/// `w:del`/`w:moveFrom` delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevisionKind {
+    Ins,
+    Del,
+}
+
+/// An open tracked-change wrapper (`w:ins`, `w:del`, `w:moveTo`,
+/// `w:moveFrom`).
+///
+/// Runs parsed inside the wrapper carry a clone of it. When
+/// `ExtractOptions::revisions` is set, rendering wraps each same-revision run
+/// group in an `<ins>`/`<del>` tag carrying the wrapper's author and date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Revision {
+    kind: RevisionKind,
+    author: Option<String>,
+    date: Option<String>,
+}
+
+/// Revision-tracking state threaded through the block and paragraph walkers.
+///
+/// `enabled` mirrors `ExtractOptions::revisions`. When false the stack is
+/// never touched and runs carry no revision, so the default output is
+/// unchanged. When true, `stack` holds the open wrappers (innermost last):
+/// a wrapper can surround whole paragraphs, so `parse_block_children` pushes
+/// the block-level ones and they stay on the stack while their paragraphs
+/// are parsed; `parse_paragraph`, the hyperlink walker, and the table-cell
+/// walkers push the wrappers that open inside their own subtree. The
+/// innermost open wrapper is the context for every run parsed inside it.
+struct Revisions {
+    enabled: bool,
+    stack: Vec<Revision>,
+}
+
+impl Revisions {
+    const fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            stack: Vec::new(),
+        }
+    }
+
+    /// Push the wrapper a start tag opens (no-op when disabled or when the
+    /// element is not a tracked-change wrapper).
+    fn push_start(&mut self, e: &quick_xml::events::BytesStart) {
+        if self.enabled {
+            if let Some(rev) = revision_from_start(e) {
+                self.stack.push(rev);
+            }
+        }
+    }
+
+    /// Pop the wrapper an end tag closes (no-op when disabled or when the
+    /// element is not a tracked-change wrapper).
+    fn pop_end(&mut self, name: &[u8]) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(kind) = revision_kind(name) {
+            if matches!(self.stack.last(), Some(rev) if rev.kind == kind) {
+                self.stack.pop();
+            }
+        }
+    }
+
+    /// The innermost open wrapper, if any.
+    fn current(&self) -> Option<&Revision> {
+        self.stack.last()
+    }
+}
+
+/// Map a tracked-change wrapper's local name to its kind.
+const fn revision_kind(name: &[u8]) -> Option<RevisionKind> {
+    match name {
+        b"ins" | b"moveTo" => Some(RevisionKind::Ins),
+        b"del" | b"moveFrom" => Some(RevisionKind::Del),
+        _ => None,
+    }
+}
+
+/// Build the [`Revision`] a tracked-change start tag opens, or `None` for
+/// any other element.
+///
+/// Attribute values are XML-unescaped here (quick-xml hands them over raw),
+/// because rendering re-escapes them for HTML exactly once.
+fn revision_from_start(e: &quick_xml::events::BytesStart) -> Option<Revision> {
+    let kind = revision_kind(e.local_name().as_ref())?;
+    Some(Revision {
+        kind,
+        author: get_attr_unescaped(e, b"w:author").or_else(|| get_attr_unescaped(e, b"author")),
+        date: get_attr_unescaped(e, b"w:date").or_else(|| get_attr_unescaped(e, b"date")),
+    })
+}
+
+/// Get an attribute value with XML entities resolved.
+///
+/// [`get_attr`] returns the raw attribute text (`&amp;` stays `&amp;`).
+/// Values that are re-emitted into HTML need the decoded text so they can be
+/// escaped exactly once. On a malformed entity the raw value is returned.
+fn get_attr_unescaped(e: &quick_xml::events::BytesStart, attr_name: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == attr_name {
+            return attr
+                .unescape_value()
+                .map(std::borrow::Cow::into_owned)
+                .ok()
+                .or_else(|| get_attr(e, attr_name));
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct Run {
     text: String,
@@ -67,6 +181,9 @@ struct Run {
     link_url: Option<String>,
     /// None = ordinary text; Some = marker run with empty `text`.
     marker: Option<NoteMarker>,
+    /// The tracked-change wrapper this run sits inside, when revisions are
+    /// being rendered. `None` for unchanged text.
+    revision: Option<Revision>,
 }
 
 impl Run {
@@ -78,6 +195,7 @@ impl Run {
             italic: false,
             link_url: None,
             marker: None,
+            revision: None,
         }
     }
 
@@ -89,6 +207,7 @@ impl Run {
             italic: false,
             link_url: None,
             marker: Some(NoteMarker::Footnote(display_index)),
+            revision: None,
         }
     }
 
@@ -100,6 +219,7 @@ impl Run {
             italic: false,
             link_url: None,
             marker: Some(NoteMarker::Endnote(display_index)),
+            revision: None,
         }
     }
 }
@@ -388,9 +508,19 @@ fn extract_to_streaming(
         xml_util::Rels::new()
     };
 
-    let comments = parse_comments_part(&mut archive)?;
-    let footnotes = parse_notes_part(&mut archive, "word/footnotes.xml", b"footnote")?;
-    let endnotes = parse_notes_part(&mut archive, "word/endnotes.xml", b"endnote")?;
+    let comments = parse_comments_part(&mut archive, opts.revisions)?;
+    let footnotes = parse_notes_part(
+        &mut archive,
+        "word/footnotes.xml",
+        b"footnote",
+        opts.revisions,
+    )?;
+    let endnotes = parse_notes_part(
+        &mut archive,
+        "word/endnotes.xml",
+        b"endnote",
+        opts.revisions,
+    )?;
 
     let mut footnotes_idx = NoteIndex::new();
     let mut endnotes_idx = NoteIndex::new();
@@ -465,11 +595,12 @@ fn parse_notes_part(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     path: &str,
     note_tag: &[u8],
+    revisions: bool,
 ) -> crate::error::Result<Vec<Note>> {
     match xml_util::open_xml(archive, path) {
         Ok(mut reader) => {
             let mut buf = Vec::new();
-            parse_notes_reader(&mut reader, &mut buf, note_tag)
+            parse_notes_reader(&mut reader, &mut buf, note_tag, revisions)
         }
         Err(crate::error::BatdocError::Zip(zip::result::ZipError::FileNotFound)) => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -478,11 +609,12 @@ fn parse_notes_part(
 
 fn parse_comments_part(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
+    revisions: bool,
 ) -> crate::error::Result<Vec<Comment>> {
     match xml_util::open_xml(archive, "word/comments.xml") {
         Ok(mut reader) => {
             let mut buf = Vec::new();
-            parse_comments_reader(&mut reader, &mut buf)
+            parse_comments_reader(&mut reader, &mut buf, revisions)
         }
         Err(crate::error::BatdocError::Zip(zip::result::ZipError::FileNotFound)) => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -502,6 +634,7 @@ fn emit_body<R: BufRead, S: ExtractSink>(
     images: &mut ZipArchive<Cursor<&[u8]>>,
     out: &mut StreamOut<'_, S>,
 ) -> crate::error::Result<()> {
+    let mut tracked = Revisions::new(opts.revisions);
     loop {
         let kind = match reader.read_event_into(buf) {
             Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"body" => 1u8,
@@ -521,6 +654,7 @@ fn emit_body<R: BufRead, S: ExtractSink>(
                     endnotes,
                     markdown,
                     opts.clone(),
+                    &mut tracked,
                     images,
                     out,
                 )?;
@@ -543,6 +677,7 @@ fn emit_block_children<R: BufRead, S: ExtractSink>(
     endnotes: &mut NoteIndex,
     markdown: bool,
     opts: ExtractOptions,
+    tracked: &mut Revisions,
     images: &mut ZipArchive<Cursor<&[u8]>>,
     out: &mut StreamOut<'_, S>,
 ) -> crate::error::Result<()> {
@@ -551,12 +686,22 @@ fn emit_block_children<R: BufRead, S: ExtractSink>(
         let mut start_tbl = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"p" => start_p = true,
-                b"tbl" => start_tbl = true,
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == stop => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                match e.local_name().as_ref() {
+                    b"p" => start_p = true,
+                    b"tbl" => start_tbl = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == stop {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -565,10 +710,13 @@ fn emit_block_children<R: BufRead, S: ExtractSink>(
             break;
         }
         if start_p {
-            let blocks = parse_paragraph(reader, buf, rels, image_rels, footnotes, endnotes);
+            let blocks =
+                parse_paragraph(reader, buf, rels, image_rels, footnotes, endnotes, tracked);
             emit_parsed_blocks(blocks, markdown, opts.clone(), images, out)?;
         } else if start_tbl {
-            emit_table(reader, buf, rels, footnotes, endnotes, markdown, out)?;
+            emit_table(
+                reader, buf, rels, footnotes, endnotes, markdown, tracked, out,
+            )?;
         }
     }
     Ok(())
@@ -625,7 +773,7 @@ fn emit_paragraph<S: ExtractSink>(
             out.write_str("\n\n")?;
         }
     } else {
-        let text: String = runs.iter().map(run_plain_text).collect();
+        let text = render_runs_plain(runs);
         let text = text.trim_end();
         if text.is_empty() {
             return Ok(());
@@ -662,6 +810,7 @@ fn emit_image<S: ExtractSink>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_table<R: BufRead, S: ExtractSink>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -669,80 +818,31 @@ fn emit_table<R: BufRead, S: ExtractSink>(
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
     markdown: bool,
+    tracked: &mut Revisions,
     out: &mut StreamOut<'_, S>,
 ) -> crate::error::Result<()> {
     if markdown {
-        // Buffer just this table's rows (a table is a bounded unit), compute
-        // the maximum width, then emit all rows padded to that width — the
-        // same shape the buffered `render_block_markdown` produces for ragged
-        // tables (later rows wider than the header).
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        loop {
-            let mut start_tr = false;
-            let mut done = false;
-            match reader.read_event_into(buf) {
-                Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"tr" => start_tr = true,
-                Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tbl" => done = true,
-                Ok(Event::Eof) | Err(_) => done = true,
-                _ => {}
-            }
-            buf.clear();
-            if done {
-                break;
-            }
-            if start_tr {
-                rows.push(parse_table_row_text(
-                    reader, buf, rels, footnotes, endnotes, markdown,
-                ));
-            }
-        }
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
-        if ncols == 0 {
-            return Ok(());
-        }
-
-        let mut md_rows: Vec<Vec<String>> = Vec::new();
-        for row in rows {
-            let mut md_row: Vec<String> = row
-                .into_iter()
-                .map(|cell| cell.replace('|', "\\|"))
-                .collect();
-            while md_row.len() < ncols {
-                md_row.push(String::new());
-            }
-            md_rows.push(md_row);
-        }
-
-        if let Some(header) = md_rows.first() {
-            out.write_str("| ")?;
-            out.write_str(&header.join(" | "))?;
-            out.write_str(" |\n")?;
-
-            out.write_str("|")?;
-            for _ in 0..ncols {
-                out.write_str(" --- |")?;
-            }
-            out.write_str("\n")?;
-
-            for row in md_rows.iter().skip(1) {
-                out.write_str("| ")?;
-                out.write_str(&row.join(" | "))?;
-                out.write_str(" |\n")?;
-            }
-            out.write_str("\n")?;
-        }
-        return Ok(());
+        return emit_table_markdown(reader, buf, rels, footnotes, endnotes, tracked, out);
     }
 
     loop {
         let mut start_tr = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"tr" => start_tr = true,
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tbl" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                if e.local_name().as_ref() == b"tr" {
+                    start_tr = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tbl" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -751,9 +851,97 @@ fn emit_table<R: BufRead, S: ExtractSink>(
             break;
         }
         if start_tr {
-            let cells = parse_table_row_text(reader, buf, rels, footnotes, endnotes, markdown);
+            let cells =
+                parse_table_row_text(reader, buf, rels, footnotes, endnotes, false, tracked);
             emit_table_row(&cells, out)?;
         }
+    }
+    Ok(())
+}
+
+/// Markdown branch of [`emit_table`]: buffer just this table's rows (a table
+/// is a bounded unit), compute the maximum width, then emit all rows padded
+/// to that width — the same shape the buffered `render_block_markdown`
+/// produces for ragged tables (later rows wider than the header).
+#[allow(clippy::too_many_arguments)]
+fn emit_table_markdown<R: BufRead, S: ExtractSink>(
+    reader: &mut Reader<R>,
+    buf: &mut Vec<u8>,
+    rels: &Rels,
+    footnotes: &mut NoteIndex,
+    endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
+    out: &mut StreamOut<'_, S>,
+) -> crate::error::Result<()> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    loop {
+        let mut start_tr = false;
+        let mut done = false;
+        match reader.read_event_into(buf) {
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                if e.local_name().as_ref() == b"tr" {
+                    start_tr = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tbl" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
+            Ok(Event::Eof) | Err(_) => done = true,
+            _ => {}
+        }
+        buf.clear();
+        if done {
+            break;
+        }
+        if start_tr {
+            rows.push(parse_table_row_text(
+                reader, buf, rels, footnotes, endnotes, true, tracked,
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if ncols == 0 {
+        return Ok(());
+    }
+
+    let mut md_rows: Vec<Vec<String>> = Vec::new();
+    for row in rows {
+        let mut md_row: Vec<String> = row
+            .into_iter()
+            .map(|cell| cell.replace('|', "\\|"))
+            .collect();
+        while md_row.len() < ncols {
+            md_row.push(String::new());
+        }
+        md_rows.push(md_row);
+    }
+
+    if let Some(header) = md_rows.first() {
+        out.write_str("| ")?;
+        out.write_str(&header.join(" | "))?;
+        out.write_str(" |\n")?;
+
+        out.write_str("|")?;
+        for _ in 0..ncols {
+            out.write_str(" --- |")?;
+        }
+        out.write_str("\n")?;
+
+        for row in md_rows.iter().skip(1) {
+            out.write_str("| ")?;
+            out.write_str(&row.join(" | "))?;
+            out.write_str(" |\n")?;
+        }
+        out.write_str("\n")?;
     }
     Ok(())
 }
@@ -782,14 +970,27 @@ fn parse_table_row_text<R: BufRead>(
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
     markdown: bool,
+    tracked: &mut Revisions,
 ) -> Vec<String> {
     let mut cells = Vec::new();
     loop {
         let mut start_tc = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"tc" => start_tc = true,
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tr" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                if e.local_name().as_ref() == b"tc" {
+                    start_tc = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tr" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -799,7 +1000,7 @@ fn parse_table_row_text<R: BufRead>(
         }
         if start_tc {
             cells.push(parse_table_cell_text(
-                reader, buf, rels, footnotes, endnotes, markdown,
+                reader, buf, rels, footnotes, endnotes, markdown, tracked,
             ));
         }
     }
@@ -813,6 +1014,7 @@ fn parse_table_cell_text<R: BufRead>(
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
     markdown: bool,
+    tracked: &mut Revisions,
 ) -> String {
     let empty_image_rels = xml_util::Rels::new();
     let mut parts = Vec::new();
@@ -821,12 +1023,22 @@ fn parse_table_cell_text<R: BufRead>(
         let mut start_tbl = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"p" => start_p = true,
-                b"tbl" => start_tbl = true,
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tc" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                match e.local_name().as_ref() {
+                    b"p" => start_p = true,
+                    b"tbl" => start_tbl = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tc" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -835,13 +1047,21 @@ fn parse_table_cell_text<R: BufRead>(
             break;
         }
         if start_p {
-            let blocks = parse_paragraph(reader, buf, rels, &empty_image_rels, footnotes, endnotes);
+            let blocks = parse_paragraph(
+                reader,
+                buf,
+                rels,
+                &empty_image_rels,
+                footnotes,
+                endnotes,
+                tracked,
+            );
             for block in blocks {
                 if let Block::Paragraph { runs, .. } = block {
                     let t = if markdown {
                         render_runs_markdown(&runs)
                     } else {
-                        runs.iter().map(run_plain_text).collect::<String>()
+                        render_runs_plain(&runs)
                     };
                     let t = t.trim().to_string();
                     if !t.is_empty() {
@@ -910,9 +1130,19 @@ fn parse_docx(data: &[u8], opts: ExtractOptions) -> crate::error::Result<DocxOut
 
     // Optional extras parts: missing parts parse to empty vectors, keeping
     // docs without comments/footnotes/endnotes identical to before.
-    let comments = parse_comments_part(&mut archive)?;
-    let footnotes = parse_notes_part(&mut archive, "word/footnotes.xml", b"footnote")?;
-    let endnotes = parse_notes_part(&mut archive, "word/endnotes.xml", b"endnote")?;
+    let comments = parse_comments_part(&mut archive, opts.revisions)?;
+    let footnotes = parse_notes_part(
+        &mut archive,
+        "word/footnotes.xml",
+        b"footnote",
+        opts.revisions,
+    )?;
+    let endnotes = parse_notes_part(
+        &mut archive,
+        "word/endnotes.xml",
+        b"endnote",
+        opts.revisions,
+    )?;
 
     let mut blocks = Vec::new();
 
@@ -947,6 +1177,7 @@ fn parse_docx(data: &[u8], opts: ExtractOptions) -> crate::error::Result<DocxOut
             &image_rels,
             &mut footnotes_idx,
             &mut endnotes_idx,
+            opts.revisions,
         );
     }
 
@@ -971,6 +1202,8 @@ fn parse_docx(data: &[u8], opts: ExtractOptions) -> crate::error::Result<DocxOut
 ///
 /// The block children of `<w:body>` are collected via the shared
 /// [`parse_block_children`] walker; anything outside the body is ignored.
+/// `revisions` enables tracked-change tracking (see [`Revisions`]).
+#[allow(clippy::too_many_arguments)]
 fn parse_body<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -979,7 +1212,9 @@ fn parse_body<R: BufRead>(
     image_rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    revisions: bool,
 ) {
+    let mut tracked = Revisions::new(revisions);
     loop {
         let kind = match reader.read_event_into(buf) {
             Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"body" => 1u8,
@@ -990,7 +1225,14 @@ fn parse_body<R: BufRead>(
         match kind {
             1 => {
                 blocks.extend(parse_block_children(
-                    reader, buf, b"body", rels, image_rels, footnotes, endnotes,
+                    reader,
+                    buf,
+                    b"body",
+                    rels,
+                    image_rels,
+                    footnotes,
+                    endnotes,
+                    &mut tracked,
                 ));
             }
             2 => break,
@@ -1008,6 +1250,12 @@ fn parse_body<R: BufRead>(
 /// paragraph/table machinery. Extra parts pass empty `Rels` and empty note
 /// indexes: hyperlinks are not resolved inside definitions and nested note
 /// references produce no markers there.
+///
+/// Tracked-change wrappers that surround whole paragraphs are pushed onto
+/// `tracked` here, so they stay on the stack while their paragraphs are parsed;
+/// wrappers that close inside a paragraph are handled by
+/// [`parse_paragraph`].
+#[allow(clippy::too_many_arguments)]
 fn parse_block_children<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -1016,6 +1264,7 @@ fn parse_block_children<R: BufRead>(
     image_rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
     loop {
@@ -1023,12 +1272,22 @@ fn parse_block_children<R: BufRead>(
         let mut start_tbl = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"p" => start_p = true,
-                b"tbl" => start_tbl = true,
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == stop => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                match e.local_name().as_ref() {
+                    b"p" => start_p = true,
+                    b"tbl" => start_tbl = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == stop {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -1038,10 +1297,10 @@ fn parse_block_children<R: BufRead>(
         }
         if start_p {
             let mut para_blocks =
-                parse_paragraph(reader, buf, rels, image_rels, footnotes, endnotes);
+                parse_paragraph(reader, buf, rels, image_rels, footnotes, endnotes, tracked);
             blocks.append(&mut para_blocks);
         } else if start_tbl {
-            blocks.push(parse_table(reader, buf, rels, footnotes, endnotes));
+            blocks.push(parse_table(reader, buf, rels, footnotes, endnotes, tracked));
         }
     }
     blocks
@@ -1092,13 +1351,14 @@ fn skip_element<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) {
 fn parse_notes_xml(xml: &str, note_tag: &[u8]) -> Vec<Note> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    parse_notes_reader(&mut reader, &mut buf, note_tag).unwrap_or_default()
+    parse_notes_reader(&mut reader, &mut buf, note_tag, false).unwrap_or_default()
 }
 
 fn parse_notes_reader<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
     note_tag: &[u8],
+    revisions: bool,
 ) -> crate::error::Result<Vec<Note>> {
     let mut notes = Vec::new();
     let mut seen = HashSet::new();
@@ -1107,6 +1367,7 @@ fn parse_notes_reader<R: BufRead>(
     let empty_rels = Rels::new();
     let mut footnotes = NoteIndex::new();
     let mut endnotes = NoteIndex::new();
+    let mut tracked = Revisions::new(revisions);
 
     loop {
         let mut id_opt = None;
@@ -1142,6 +1403,7 @@ fn parse_notes_reader<R: BufRead>(
                 &empty_rels,
                 &mut footnotes,
                 &mut endnotes,
+                &mut tracked,
             );
             notes.push(Note {
                 id,
@@ -1176,18 +1438,20 @@ fn parse_endnotes_xml(xml: &str) -> Vec<Note> {
 fn parse_comments_xml(xml: &str) -> Vec<Comment> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    parse_comments_reader(&mut reader, &mut buf).unwrap_or_default()
+    parse_comments_reader(&mut reader, &mut buf, false).unwrap_or_default()
 }
 
 fn parse_comments_reader<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
+    revisions: bool,
 ) -> crate::error::Result<Vec<Comment>> {
     let mut comments = Vec::new();
     let mut seen = HashSet::new();
     let empty_rels = Rels::new();
     let mut footnotes = NoteIndex::new();
     let mut endnotes = NoteIndex::new();
+    let mut tracked = Revisions::new(revisions);
 
     loop {
         let mut id_opt = None;
@@ -1230,6 +1494,7 @@ fn parse_comments_reader<R: BufRead>(
                 &empty_rels,
                 &mut footnotes,
                 &mut endnotes,
+                &mut tracked,
             );
             if blocks_have_text(&blocks) {
                 comments.push(Comment { id, author, blocks });
@@ -1245,6 +1510,12 @@ fn parse_comments_reader<R: BufRead>(
 /// is active, any `<w:drawing>` elements (which live inside `<w:r>` runs)
 /// produce additional `Block::Image` entries. The paragraph is always first,
 /// followed by any images found.
+///
+/// Tracked-change wrappers (`w:ins`/`w:del`/`w:moveTo`/`w:moveFrom`) that
+/// open and close inside the paragraph are pushed onto `tracked`, and every run
+/// records the innermost open wrapper. Inside a deletion context both `w:t`
+/// and `w:delText` are read (`w:del` uses `w:delText`, `w:moveFrom` uses
+/// `w:t`); outside a deletion only `w:t` is.
 fn parse_paragraph<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -1252,6 +1523,7 @@ fn parse_paragraph<R: BufRead>(
     image_rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
 ) -> Vec<Block> {
     let mut style = ParaStyle::default();
     let mut runs: Vec<Run> = Vec::new();
@@ -1266,16 +1538,27 @@ fn parse_paragraph<R: BufRead>(
         let mut empty_br = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"pPr" => start_ppr = true,
-                b"r" => start_r = true,
-                b"hyperlink" => {
-                    start_hyperlink = true;
-                    hyperlink_url = get_attr(e, b"r:id").and_then(|rid| rels.get(&rid).cloned());
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                match e.local_name().as_ref() {
+                    b"pPr" => start_ppr = true,
+                    b"r" => start_r = true,
+                    b"hyperlink" => {
+                        start_hyperlink = true;
+                        hyperlink_url =
+                            get_attr(e, b"r:id").and_then(|rid| rels.get(&rid).cloned());
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"p" => done = true,
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"p" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
                 b"tab" => empty_tab = true,
                 b"br" => empty_br = true,
@@ -1291,7 +1574,14 @@ fn parse_paragraph<R: BufRead>(
         if start_ppr {
             parse_para_props(reader, buf, &mut style);
         } else if start_r {
-            let (run_runs, img_opt) = parse_run(reader, buf, image_rels, footnotes, endnotes);
+            let (run_runs, img_opt) = parse_run(
+                reader,
+                buf,
+                image_rels,
+                footnotes,
+                endnotes,
+                tracked.current(),
+            );
             runs.extend(run_runs);
             if let Some(blk) = img_opt {
                 image_blocks.push(blk);
@@ -1306,6 +1596,7 @@ fn parse_paragraph<R: BufRead>(
                 &mut image_blocks,
                 footnotes,
                 endnotes,
+                tracked,
             );
         } else if empty_tab {
             runs.push(Run {
@@ -1314,6 +1605,7 @@ fn parse_paragraph<R: BufRead>(
                 italic: false,
                 link_url: None,
                 marker: None,
+                revision: tracked.current().cloned(),
             });
         } else if empty_br {
             runs.push(Run {
@@ -1322,6 +1614,7 @@ fn parse_paragraph<R: BufRead>(
                 italic: false,
                 link_url: None,
                 marker: None,
+                revision: tracked.current().cloned(),
             });
         }
     }
@@ -1400,13 +1693,15 @@ fn parse_heading_level(val: &str) -> Option<u8> {
 /// Emit a marker `Run` for a `w:footnoteReference`/`w:endnoteReference` id.
 ///
 /// The display index is assigned by the matching [`NoteIndex`] on first
-/// sight; references to ids with no definition are dropped (no marker).
+/// sight; references to ids with no definition are dropped (no marker). The
+/// marker carries the surrounding tracked-change wrapper, if any.
 fn push_note_marker(
     runs: &mut Vec<Run>,
     name: &[u8],
     id: &str,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    revision: Option<&Revision>,
 ) {
     let marker = if name == b"footnoteReference" {
         footnotes.marker_for(id).map(NoteMarker::Footnote)
@@ -1414,10 +1709,11 @@ fn push_note_marker(
         endnotes.marker_for(id).map(NoteMarker::Endnote)
     };
     if let Some(marker) = marker {
-        let run = match marker {
+        let mut run = match marker {
             NoteMarker::Footnote(n) => Run::footnote_ref(n),
             NoteMarker::Endnote(n) => Run::endnote_ref(n),
         };
+        run.revision = revision.cloned();
         runs.push(run);
     }
 }
@@ -1433,6 +1729,11 @@ fn push_note_marker(
 /// bodies) are skipped entirely. When `image_rels` is non-empty and a
 /// `<w:drawing>` is found inside the run, the image reference is extracted
 /// and returned as a `Block::Image`.
+///
+/// `revision` is the innermost open tracked-change wrapper, if any. Inside a
+/// deletion context both `w:t` and `w:delText` are read: `w:del` carries
+/// `w:delText`, but `w:moveFrom` carries ordinary `w:t` runs (`ECMA-376`
+/// `MoveFromRun`). `w:delText` outside a deletion is ignored.
 #[allow(clippy::too_many_lines)]
 fn parse_run<R: BufRead>(
     reader: &mut Reader<R>,
@@ -1440,12 +1741,14 @@ fn parse_run<R: BufRead>(
     image_rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    revision: Option<&Revision>,
 ) -> (Vec<Run>, Option<Block>) {
     let mut bold = false;
     let mut italic = false;
     let mut text = String::new();
     let mut image_block: Option<Block> = None;
     let mut runs: Vec<Run> = Vec::new();
+    let in_del = matches!(revision.map(|rev| rev.kind), Some(RevisionKind::Del));
 
     // Emit any accumulated text as a run before a marker run, so runs keep
     // their document order even when a run mixes text and references.
@@ -1454,6 +1757,7 @@ fn parse_run<R: BufRead>(
             let mut run = Run::text(std::mem::take(text));
             run.bold = bold;
             run.italic = italic;
+            run.revision = revision.cloned();
             runs.push(run);
         }
     };
@@ -1476,6 +1780,7 @@ fn parse_run<R: BufRead>(
                 match name.as_ref() {
                     b"rPr" => start_rpr = true,
                     b"t" => start_t = true,
+                    b"delText" if in_del => start_t = true,
                     b"drawing" if !image_rels.is_empty() => start_drawing = true,
                     b"footnoteReference" | b"endnoteReference" => {
                         start_note = Some((
@@ -1530,7 +1835,7 @@ fn parse_run<R: BufRead>(
         } else if let Some((name, id)) = start_note {
             if let Some(id) = id {
                 flush_text(&mut runs, &mut text, bold, italic);
-                push_note_marker(&mut runs, &name, &id, footnotes, endnotes);
+                push_note_marker(&mut runs, &name, &id, footnotes, endnotes, revision);
             }
             loop {
                 let ended = match reader.read_event_into(buf) {
@@ -1552,7 +1857,7 @@ fn parse_run<R: BufRead>(
         } else if let Some((name, id)) = empty_note {
             if let Some(id) = id {
                 flush_text(&mut runs, &mut text, bold, italic);
-                push_note_marker(&mut runs, &name, &id, footnotes, endnotes);
+                push_note_marker(&mut runs, &name, &id, footnotes, endnotes, revision);
             }
         } else if empty_b {
             bold = true;
@@ -1611,6 +1916,10 @@ fn parse_run_props<R: BufRead>(
 }
 
 /// Parse runs inside a `<w:hyperlink>` element, tagging each run with the URL.
+///
+/// Tracked-change wrappers inside the hyperlink are pushed onto `tracked` so
+/// each run records its wrapper; the caller has already pushed any wrapper
+/// that surrounds the hyperlink itself.
 #[allow(clippy::too_many_arguments)]
 fn parse_hyperlink_runs<R: BufRead>(
     reader: &mut Reader<R>,
@@ -1621,13 +1930,26 @@ fn parse_hyperlink_runs<R: BufRead>(
     image_blocks: &mut Vec<Block>,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
 ) {
     loop {
         let mut start_r = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"r" => start_r = true,
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"hyperlink" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                if e.local_name().as_ref() == b"r" {
+                    start_r = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"hyperlink" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -1636,7 +1958,14 @@ fn parse_hyperlink_runs<R: BufRead>(
             break;
         }
         if start_r {
-            let (run_runs, img_opt) = parse_run(reader, buf, image_rels, footnotes, endnotes);
+            let (run_runs, img_opt) = parse_run(
+                reader,
+                buf,
+                image_rels,
+                footnotes,
+                endnotes,
+                tracked.current(),
+            );
             for mut run in run_runs {
                 run.link_url = url.map(String::from);
                 runs.push(run);
@@ -1770,6 +2099,7 @@ fn parse_table<R: BufRead>(
     rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
 ) -> Block {
     let mut rows: Vec<Row> = Vec::new();
 
@@ -1777,8 +2107,20 @@ fn parse_table<R: BufRead>(
         let mut start_tr = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"tr" => start_tr = true,
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tbl" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                if e.local_name().as_ref() == b"tr" {
+                    start_tr = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tbl" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -1787,7 +2129,9 @@ fn parse_table<R: BufRead>(
             break;
         }
         if start_tr {
-            rows.push(parse_table_row(reader, buf, rels, footnotes, endnotes));
+            rows.push(parse_table_row(
+                reader, buf, rels, footnotes, endnotes, tracked,
+            ));
         }
     }
 
@@ -1801,6 +2145,7 @@ fn parse_table_row<R: BufRead>(
     rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
 ) -> Row {
     let mut cells: Row = Vec::new();
 
@@ -1808,8 +2153,20 @@ fn parse_table_row<R: BufRead>(
         let mut start_tc = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"tc" => start_tc = true,
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tr" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                if e.local_name().as_ref() == b"tc" {
+                    start_tc = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tr" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -1818,7 +2175,9 @@ fn parse_table_row<R: BufRead>(
             break;
         }
         if start_tc {
-            cells.push(parse_table_cell(reader, buf, rels, footnotes, endnotes));
+            cells.push(parse_table_cell(
+                reader, buf, rels, footnotes, endnotes, tracked,
+            ));
         }
     }
 
@@ -1835,6 +2194,7 @@ fn parse_table_cell<R: BufRead>(
     rels: &Rels,
     footnotes: &mut NoteIndex,
     endnotes: &mut NoteIndex,
+    tracked: &mut Revisions,
 ) -> Cell {
     let empty_image_rels = xml_util::Rels::new();
     let mut blocks = Vec::new();
@@ -1844,12 +2204,22 @@ fn parse_table_cell<R: BufRead>(
         let mut start_tbl = false;
         let mut done = false;
         match reader.read_event_into(buf) {
-            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"p" => start_p = true,
-                b"tbl" => start_tbl = true,
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"tc" => done = true,
+            Ok(Event::Start(ref e)) => {
+                tracked.push_start(e);
+                match e.local_name().as_ref() {
+                    b"p" => start_p = true,
+                    b"tbl" => start_tbl = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tc" {
+                    done = true;
+                } else {
+                    tracked.pop_end(name.as_ref());
+                }
+            }
             Ok(Event::Eof) | Err(_) => done = true,
             _ => {}
         }
@@ -1858,11 +2228,18 @@ fn parse_table_cell<R: BufRead>(
             break;
         }
         if start_p {
-            let mut para_blocks =
-                parse_paragraph(reader, buf, rels, &empty_image_rels, footnotes, endnotes);
+            let mut para_blocks = parse_paragraph(
+                reader,
+                buf,
+                rels,
+                &empty_image_rels,
+                footnotes,
+                endnotes,
+                tracked,
+            );
             blocks.append(&mut para_blocks);
         } else if start_tbl {
-            blocks.push(parse_table(reader, buf, rels, footnotes, endnotes));
+            blocks.push(parse_table(reader, buf, rels, footnotes, endnotes, tracked));
         }
     }
 
@@ -1884,6 +2261,83 @@ fn run_plain_text(r: &Run) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Render runs as plain text, wrapping each same-revision run group in an
+/// `<ins>`/`<del>` tag. The same tags are used in markdown and plain text.
+fn render_runs_plain(runs: &[Run]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < runs.len() {
+        let revision = runs[i].revision.clone();
+        let start = i;
+        while i < runs.len() && runs[i].revision == revision {
+            i += 1;
+        }
+        let inner: String = runs[start..i].iter().map(run_plain_text).collect();
+        match &revision {
+            Some(rev) if !inner.is_empty() => {
+                push_revision_open(&mut out, rev);
+                out.push_str(&markup::escape_html_text(&inner));
+                push_revision_close(&mut out, rev);
+            }
+            _ => out.push_str(&inner),
+        }
+    }
+    out
+}
+
+/// Append the open tag of a tracked-change wrapper: `<ins …>` or `<del …>`.
+///
+/// `datetime` carries the wrapper's `w:date` and `data-author` its
+/// `w:author`; each attribute is omitted when absent or empty. Attribute
+/// values are escaped for HTML.
+fn push_revision_open(out: &mut String, rev: &Revision) {
+    out.push_str(match rev.kind {
+        RevisionKind::Ins => "<ins",
+        RevisionKind::Del => "<del",
+    });
+    if let Some(date) = rev.date.as_deref().filter(|date| !date.is_empty()) {
+        out.push_str(" datetime=\"");
+        out.push_str(&escape_revision_attr(date));
+        out.push('"');
+    }
+    if let Some(author) = &rev.author {
+        if !author.is_empty() {
+            out.push_str(" data-author=\"");
+            out.push_str(&escape_revision_attr(author));
+            out.push('"');
+        }
+    }
+    out.push('>');
+}
+
+/// Append the close tag of a tracked-change wrapper.
+fn push_revision_close(out: &mut String, rev: &Revision) {
+    out.push_str(match rev.kind {
+        RevisionKind::Ins => "</ins>",
+        RevisionKind::Del => "</del>",
+    });
+}
+
+/// Escape an HTML attribute value: `&`, `<`, `>`, and `"`, plus the control
+/// characters that would otherwise break out of the quoted attribute:
+/// newline, carriage return, and tab as numeric character references.
+fn escape_revision_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Extract text content from a cell's blocks, joining paragraphs with spaces.
 fn cell_to_text(cell: &[Block], use_markdown: bool) -> String {
     cell.iter()
@@ -1892,7 +2346,7 @@ fn cell_to_text(cell: &[Block], use_markdown: bool) -> String {
                 let t = if use_markdown {
                     render_runs_markdown(runs)
                 } else {
-                    runs.iter().map(run_plain_text).collect::<String>()
+                    render_runs_plain(runs)
                 };
                 let t = t.trim().to_string();
                 if t.is_empty() {
@@ -1923,7 +2377,7 @@ fn render_plain(blocks: &[Block]) -> String {
 fn render_block_plain(block: &Block, out: &mut String, first: &mut bool) {
     match block {
         Block::Paragraph { runs, .. } => {
-            let text: String = runs.iter().map(run_plain_text).collect();
+            let text = render_runs_plain(runs);
             let text = text.trim_end();
             if !text.is_empty() {
                 if !*first {
@@ -2058,18 +2512,47 @@ fn render_block_markdown(block: &Block, out: &mut String) {
 }
 
 /// Render runs with markdown inline formatting (bold/italic/hyperlinks)
-/// and footnote/endnote markers.
+/// and footnote/endnote markers, wrapping each same-revision run group in
+/// an `<ins>`/`<del>` tag.
 ///
-/// Marker runs are emitted directly as `[^n]` / `[^eN]` labels so they
-/// are never wrapped in formatting markers or absorbed by hyperlink
-/// grouping. Consecutive ordinary runs are delegated to the shared
-/// markup renderer, which groups adjacent runs sharing the same
-/// `link_url` so the markdown link wraps the entire visible text:
-/// `[text](url)` instead of producing separate
+/// Runs are grouped by their tracked-change wrapper first, so a revision
+/// boundary always splits markdown formatting and hyperlink grouping: a
+/// bold inserted word cannot merge with a neighbouring bold run into one
+/// `**` pair that swallows the tag, and a link groups only across runs that
+/// share the same URL and the same revision. Within one group,
+/// [`render_run_group_markdown`] applies the usual rules.
+fn render_runs_markdown(runs: &[Run]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < runs.len() {
+        let revision = runs[i].revision.clone();
+        let start = i;
+        while i < runs.len() && runs[i].revision == revision {
+            i += 1;
+        }
+        let inner = render_run_group_markdown(&runs[start..i]);
+        match &revision {
+            Some(rev) if !inner.is_empty() => {
+                push_revision_open(&mut out, rev);
+                out.push_str(&inner);
+                push_revision_close(&mut out, rev);
+            }
+            _ => out.push_str(&inner),
+        }
+    }
+    out
+}
+
+/// Render one same-revision run group: marker runs are emitted directly as
+/// `[^n]` / `[^eN]` labels so they are never wrapped in formatting markers
+/// or absorbed by hyperlink grouping. Consecutive ordinary runs are
+/// delegated to the shared markup renderer, which groups adjacent runs
+/// sharing the same `link_url` so the markdown link wraps the entire
+/// visible text: `[text](url)` instead of producing separate
 /// `[part1](url)[part2](url)` fragments. Markers therefore act as
 /// boundaries between hyperlink groups, but never alter the rendering
 /// of ordinary runs.
-fn render_runs_markdown(runs: &[Run]) -> String {
+fn render_run_group_markdown(runs: &[Run]) -> String {
     let mut out = String::new();
     let mut i = 0;
 
@@ -2119,6 +2602,9 @@ impl markup::InlineRun for Run {
     }
     fn link_url(&self) -> Option<&str> {
         self.link_url.as_deref()
+    }
+    fn html_escape_text(&self) -> bool {
+        self.revision.is_some()
     }
 }
 
@@ -2626,6 +3112,7 @@ mod tests {
             italic: false,
             link_url: None,
             marker: None,
+            revision: None,
         };
         let br = Run {
             text: "\n".into(),
@@ -2633,6 +3120,7 @@ mod tests {
             italic: false,
             link_url: None,
             marker: None,
+            revision: None,
         };
         assert_eq!(run_plain_text(&tab), "\t");
         assert_eq!(run_plain_text(&br), "\n");
@@ -2673,7 +3161,14 @@ mod tests {
             Ok(Event::Start(_))
         ));
         buf.clear();
-        parse_run(&mut reader, &mut buf, &Rels::new(), footnotes, endnotes)
+        parse_run(
+            &mut reader,
+            &mut buf,
+            &Rels::new(),
+            footnotes,
+            endnotes,
+            None,
+        )
     }
 
     #[test]
@@ -2786,6 +3281,7 @@ mod tests {
             Ok(Event::Start(_))
         ));
         buf.clear();
+        let mut tracked = Revisions::new(false);
         let blocks = parse_paragraph(
             &mut reader,
             &mut buf,
@@ -2793,6 +3289,7 @@ mod tests {
             &Rels::new(),
             &mut footnotes,
             &mut endnotes,
+            &mut tracked,
         );
 
         assert_eq!(blocks.len(), 1);
@@ -2827,6 +3324,7 @@ mod tests {
         buf.clear();
         let mut rels = Rels::new();
         rels.insert("rId9".into(), "https://example.com".into());
+        let mut tracked = Revisions::new(false);
         let blocks = parse_paragraph(
             &mut reader,
             &mut buf,
@@ -2834,6 +3332,7 @@ mod tests {
             &Rels::new(),
             &mut footnotes,
             &mut endnotes,
+            &mut tracked,
         );
 
         match &blocks[0] {
@@ -2870,12 +3369,14 @@ mod tests {
             Ok(Event::Start(_))
         ));
         buf.clear();
+        let mut tracked = Revisions::new(false);
         let table = parse_table(
             &mut reader,
             &mut buf,
             &Rels::new(),
             &mut footnotes,
             &mut endnotes,
+            &mut tracked,
         );
 
         assert!(matches!(&table, Block::Table { rows } if rows.len() == 1));
@@ -3933,5 +4434,409 @@ mod tests {
         let mut plain_b = String::new();
         extract_plain_to(&data, opts, &mut plain_b).unwrap();
         assert_eq!(plain_a, plain_b);
+    }
+
+    // ── tracked changes (--revisions / ExtractOptions.revisions) ─────
+
+    fn revision_opts() -> crate::ExtractOptions {
+        crate::ExtractOptions {
+            revisions: true,
+            ..crate::ExtractOptions::default()
+        }
+    }
+
+    #[test]
+    fn extract_revisions_off_keeps_ins_text_and_drops_deltext() {
+        let body = concat!(
+            r#"<w:p><w:r><w:t>Keep </w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="A" w:date="D"><w:r><w:t>added</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="A" w:date="D"><w:r><w:delText>removed</w:delText></w:r></w:del>"#,
+            r#"<w:r><w:t> tail</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let md = extract_markdown(&data, crate::ExtractOptions::default()).unwrap();
+        assert_eq!(md, "Keep added tail\n\n");
+        assert!(
+            !md.contains("<ins") && !md.contains("<del"),
+            "tags leaked without the flag: {md}"
+        );
+        assert_eq!(
+            extract_plain(&data, crate::ExtractOptions::default()).unwrap(),
+            "Keep added tail\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_wraps_adjacent_del_and_ins_in_order() {
+        // A replacement stays two tags — deletion first, insertion second —
+        // with the unchanged words around them untouched.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>Before </w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="Ada" w:date="2024-01-15T09:00:00Z"><w:r><w:delText>colour</w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="2" w:author="Ada" w:date="2024-01-15T09:00:00Z"><w:r><w:t>color</w:t></w:r></w:ins>"#,
+            r#"<w:r><w:t> after</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let tags = concat!(
+            r#"<del datetime="2024-01-15T09:00:00Z" data-author="Ada">colour</del>"#,
+            r#"<ins datetime="2024-01-15T09:00:00Z" data-author="Ada">color</ins>"#,
+        );
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            format!("Before {tags} after\n\n")
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            format!("Before {tags} after\n")
+        );
+    }
+
+    #[test]
+    fn extract_revisions_missing_author_date_and_escaped_author() {
+        let body = concat!(
+            r#"<w:p>"#,
+            r#"<w:ins w:id="1"><w:r><w:t>no attrs</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="Alice"><w:r><w:delText>author only</w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="3" w:date="2024-01-15T09:00:00Z"><w:r><w:t>date only</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="4" w:author="Ada &amp; &quot;Danger&quot;" w:date="2024-01-15T09:00:00Z"><w:r><w:delText>quoted</w:delText></w:r></w:del>"#,
+            r#"</w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let expected = concat!(
+            "<ins>no attrs</ins>",
+            r#"<del data-author="Alice">author only</del>"#,
+            r#"<ins datetime="2024-01-15T09:00:00Z">date only</ins>"#,
+            r#"<del datetime="2024-01-15T09:00:00Z" data-author="Ada &amp; &quot;Danger&quot;">quoted</del>"#,
+        );
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            format!("{expected}\n\n")
+        );
+    }
+
+    #[test]
+    fn extract_revisions_escapes_text_content() {
+        let body = r#"<w:p><w:ins w:id="1" w:author="A" w:date="D"><w:r><w:t>a &lt; b &amp; c &gt; d</w:t></w:r></w:ins></w:p>"#;
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let tag = r#"<ins datetime="D" data-author="A">a &lt; b &amp; c &gt; d</ins>"#;
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            format!("{tag}\n\n")
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            format!("{tag}\n")
+        );
+    }
+
+    #[test]
+    fn extract_revisions_bold_inside_ins_stays_inside_tag() {
+        // The revision boundary must split markdown grouping: the plain bold
+        // run and the inserted bold run may not share one `**` pair.
+        let body = concat!(
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>plain</w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="A" w:date="D"><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r></w:ins>"#,
+            r#"</w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "**plain**<ins datetime=\"D\" data-author=\"A\">**bold**</ins>\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_hyperlink_groups_only_within_one_revision() {
+        let body = concat!(
+            r#"<w:p><w:hyperlink r:id="rId9">"#,
+            r#"<w:r><w:t>a</w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="A" w:date="D"><w:r><w:t>b</w:t></w:r><w:r><w:t>b2</w:t></w:r></w:ins>"#,
+            r#"<w:r><w:t>c</w:t></w:r>"#,
+            r#"</w:hyperlink></w:p>"#,
+        );
+        let rels_xml = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+</Relationships>"#;
+        let data = minimal_docx(&[
+            ("word/document.xml", &document_xml(body)),
+            ("word/_rels/document.xml.rels", rels_xml),
+        ]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "[a](https://example.com)<ins datetime=\"D\" data-author=\"A\">[bb2](https://example.com)</ins>[c](https://example.com)\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_in_table_cell() {
+        let body = concat!(
+            "<w:tbl><w:tr>",
+            r#"<w:tc><w:p><w:r><w:t>a</w:t></w:r><w:ins w:id="1" w:author="A" w:date="D"><w:r><w:t>added</w:t></w:r></w:ins></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:del w:id="2" w:author="A" w:date="D"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p></w:tc>"#,
+            "</w:tr></w:tbl>",
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let md = extract_markdown(&data, revision_opts()).unwrap();
+        assert!(
+            md.contains(
+                "| a<ins datetime=\"D\" data-author=\"A\">added</ins> | \
+                 <del datetime=\"D\" data-author=\"A\">gone</del> |"
+            ),
+            "table markdown: {md}"
+        );
+        // The deletion-only cell is not dropped: the `<del>` tag is content.
+        let plain = extract_plain(&data, revision_opts()).unwrap();
+        assert!(
+            plain.contains(
+                "a<ins datetime=\"D\" data-author=\"A\">added</ins>\t\
+                 <del datetime=\"D\" data-author=\"A\">gone</del>"
+            ),
+            "table plain: {plain}"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_del_wrapping_whole_paragraph() {
+        let body = concat!(
+            r#"<w:p><w:r><w:t>keep</w:t></w:r></w:p>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:p><w:r><w:delText>whole paragraph gone</w:delText></w:r></w:p></w:del>"#,
+            r#"<w:p><w:r><w:t>tail</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "keep\n\n<del datetime=\"D\" data-author=\"A\">whole paragraph gone</del>\n\ntail\n\n"
+        );
+        // Accepted (default): the deleted paragraph renders empty and is
+        // omitted entirely.
+        assert_eq!(
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
+            "keep\n\ntail\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_move_from_and_move_to() {
+        // Word writes `w:t` inside `w:moveFrom` (MoveFromRun, ECMA-376
+        // §17.13.5.22), not `w:delText`.
+        let body = concat!(
+            r#"<w:p>"#,
+            r#"<w:moveFrom w:id="1" w:author="A" w:date="D"><w:r><w:t>moved away</w:t></w:r></w:moveFrom>"#,
+            r#"<w:moveTo w:id="2" w:author="A" w:date="D"><w:r><w:t>moved here</w:t></w:r></w:moveTo>"#,
+            r#"</w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "<del datetime=\"D\" data-author=\"A\">moved away</del><ins datetime=\"D\" data-author=\"A\">moved here</ins>\n\n"
+        );
+        // Default: both texts are `w:t`, so both survive concatenated.
+        assert_eq!(
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
+            "moved awaymoved here\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_wt_inside_del_is_read() {
+        // Word writes `w:delText` inside `w:del`, but a non-conformant
+        // `w:t` there must not vanish when revisions are on.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>before </w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:t>gone</w:t></w:r></w:del>"#,
+            r#"<w:r><w:t> after</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "before <del datetime=\"D\" data-author=\"A\">gone</del> after\n\n"
+        );
+        // Accept-all (pre-existing behavior): every `w:t` is read, so the
+        // deletion's text survives without a tag.
+        assert_eq!(
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
+            "before gone after\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_whitespace_only_del_keeps_its_tag() {
+        // An empty revision means no characters. A preserved space is a
+        // character, so the tag stays and the space stays inside it.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>foo</w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:delText xml:space="preserve"> </w:delText></w:r></w:del>"#,
+            r#"<w:r><w:t>bar</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "foo<del datetime=\"D\" data-author=\"A\"> </del>bar\n\n"
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            "foo<del datetime=\"D\" data-author=\"A\"> </del>bar\n"
+        );
+        assert_eq!(
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap(),
+            "foobar\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_deleted_br_stays_inside_del() {
+        // A deleted `w:br` is a newline character inside the deletion; it
+        // must render inside `<del>`, not as a bare break between words.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>above</w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:br/></w:r></w:del>"#,
+            r#"<w:r><w:t>below</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "above<del datetime=\"D\" data-author=\"A\">\n</del>below\n\n"
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            "above<del datetime=\"D\" data-author=\"A\">\n</del>below\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_empty_date_omits_datetime() {
+        let body = r#"<w:p><w:ins w:id="1" w:author="A" w:date=""><w:r><w:t>added</w:t></w:r></w:ins></w:p>"#;
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            "<ins data-author=\"A\">added</ins>\n\n"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_author_newlines_stay_inside_the_attribute() {
+        // A newline in `w:author` must not break out of the quoted
+        // attribute, where the next line would become live markdown (and
+        // bypass `safe_link_url`).
+        let body = concat!(
+            r#"<w:p><w:ins w:id="1" w:author="x&#10;&#10;[click](javascript:alert(1))" w:date="D">"#,
+            r#"<w:r><w:t>added</w:t></w:r></w:ins></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let md = extract_markdown(&data, revision_opts()).unwrap();
+        assert_eq!(
+            md,
+            "<ins datetime=\"D\" data-author=\"x&#10;&#10;[click](javascript:alert(1))\">added</ins>\n\n"
+        );
+        assert!(
+            !md.contains("\n\n[click]"),
+            "author broke out of the attribute: {md:?}"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_empty_wrappers_emit_nothing() {
+        let body = concat!(
+            r#"<w:p><w:r><w:t>a</w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="A" w:date="D"/>"#,
+            r#"<w:del w:id="2" w:author="A" w:date="D"><w:r><w:delText></w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="3" w:author="A" w:date="D"><w:r><w:t></w:t></w:r></w:ins>"#,
+            r#"<w:r><w:t>b</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(extract_markdown(&data, revision_opts()).unwrap(), "ab\n\n");
+        assert_eq!(extract_plain(&data, revision_opts()).unwrap(), "ab\n");
+    }
+
+    #[test]
+    fn extract_revisions_flag_no_revisions_is_byte_identical() {
+        let body = concat!(
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Bold</w:t></w:r><w:r><w:t> and plain</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Second</w:t></w:r></w:p>"#,
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        assert_eq!(
+            extract_markdown(&data, revision_opts()).unwrap(),
+            extract_markdown(&data, crate::ExtractOptions::default()).unwrap()
+        );
+        assert_eq!(
+            extract_plain(&data, revision_opts()).unwrap(),
+            extract_plain(&data, crate::ExtractOptions::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn extract_revisions_comment_trailer_present_and_not_wrapped() {
+        let body = r#"<w:p><w:ins w:id="1" w:author="A" w:date="D"><w:r><w:t>inserted</w:t></w:r></w:ins></w:p>"#;
+        let data = minimal_docx(&[
+            ("word/document.xml", &document_xml(body)),
+            ("word/comments.xml", COMMENTS_XML),
+        ]);
+        let md = extract_markdown(&data, revision_opts()).unwrap();
+        assert!(
+            md.contains("<ins datetime=\"D\" data-author=\"A\">inserted</ins>"),
+            "body revision missing: {md}"
+        );
+        let trailer = md.split("## Comments").nth(1).expect("comments trailer");
+        assert!(trailer.contains("### Alice"), "trailer missing: {md}");
+        assert!(trailer.contains("First para"), "comment text missing: {md}");
+        assert!(
+            !trailer.contains("<ins") && !trailer.contains("<del"),
+            "comment trailer wrapped as a revision: {md}"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_inside_comment_body_are_tagged() {
+        // Section 3: a revision inside a comments/footnotes/endnotes part is
+        // rendered with the same tags when the part is parsed.
+        let comments_xml = r#"<?xml version="1.0"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="Alice"><w:p><w:ins w:id="1" w:author="Bob" w:date="D"><w:r><w:t>inserted note</w:t></w:r></w:ins></w:p></w:comment>
+</w:comments>"#;
+        let data = minimal_docx(&[
+            (
+                "word/document.xml",
+                &document_xml(r"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"),
+            ),
+            ("word/comments.xml", comments_xml),
+        ]);
+        let md = extract_markdown(&data, revision_opts()).unwrap();
+        assert!(
+            md.contains("<ins datetime=\"D\" data-author=\"Bob\">inserted note</ins>"),
+            "comment revision not tagged: {md}"
+        );
+    }
+
+    #[test]
+    fn extract_revisions_buffered_ocr_path_matches_streaming() {
+        // `opts.ocr` routes DOCX through the buffered block walker; the two
+        // paths must render tracked changes identically. No images are
+        // present, so no OCR model is touched.
+        let body = concat!(
+            r#"<w:p><w:r><w:t>keep </w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="D"><w:r><w:delText>old</w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="2" w:author="A" w:date="D"><w:r><w:t>new</w:t></w:r></w:ins>"#,
+            r#"</w:p>"#,
+            "<w:tbl><w:tr>",
+            r#"<w:tc><w:p><w:del w:id="3" w:author="A" w:date="D"><w:r><w:delText>cell gone</w:delText></w:r></w:del></w:p></w:tc>"#,
+            "</w:tr></w:tbl>",
+        );
+        let data = minimal_docx(&[("word/document.xml", &document_xml(body))]);
+        let streamed = extract_markdown(&data, revision_opts()).unwrap();
+        let buffered = extract_markdown(
+            &data,
+            crate::ExtractOptions {
+                ocr: true,
+                ..revision_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed, buffered);
+        assert!(
+            buffered.contains("<del datetime=\"D\" data-author=\"A\">old</del>"),
+            "buffered revision missing: {buffered}"
+        );
     }
 }

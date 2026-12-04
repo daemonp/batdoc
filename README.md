@@ -108,6 +108,9 @@ Spreadsheets render as markdown tables, one `##` section per sheet.
 Hyperlinks in all formats are rendered as `[text](url)` in markdown.
 Comments, footnotes, and endnotes are appended after the body when
 present, with `[^1]` / `[^e1]` markers at each reference site.
+Word tracked changes are shown as accepted by default (insertions kept,
+deletions dropped); `--revisions` instead wraps them in HTML `<ins>` and
+`<del>` tags carrying the author and time.
 
 `.doc` is trickier. The binary format buries style info in structures we
 don't fully parse, so markdown structure is inferred heuristically from the
@@ -170,6 +173,8 @@ cat FILE | batdoc [OPTIONS]
   -m, --markdown    force markdown (default on tty)
   -i, --images      embed images as inline base64 data URIs
       --ocr         OCR embedded images (docx/pptx); textless PDFs auto-OCR
+      --revisions   show Word tracked changes in .docx as <ins>/<del> tags
+                    with author and time, instead of accepting them
       --password SECRET  password for encrypted PDF/Office documents; prompts
                          without echo when omitted and stdin is a tty
       --strip-text STR   remove rotated PDF text containing STR (repeatable,
@@ -191,6 +196,13 @@ The resulting markdown is self-contained — no external image files
 needed. JPEG, PNG, GIF, WebP, and BMP images are supported; vector
 formats (EMF/WMF) are silently skipped. Ignored in plain text mode
 and for formats without OOXML image support (`.doc`, `.xls`, `.pdf`).
+
+`--revisions` shows `.docx` tracked changes as HTML `<ins>` and `<del>`
+tags with `datetime` and `data-author` attributes, in document order.
+Insertions (`w:ins`, `w:moveTo`) and deletions (`w:del`, `w:moveFrom`)
+stay separate tags; without the flag, changes are shown as accepted —
+insertions kept, deletions dropped. Both plain and markdown output honor
+the flag.
 
 `--strip-text` and `--strip-watermarks` clean up PDF watermark text.
 Watermarks are often drawn at an angle (e.g. 45°), and ordinary line

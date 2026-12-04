@@ -264,6 +264,11 @@ pub struct ExtractOptions {
     /// image input is always OCR'd. No effect when built without the
     /// `ocr` feature.
     pub ocr: bool,
+    /// Show DOCX tracked changes as HTML `<ins>`/`<del>` tags carrying the
+    /// revision author and time, instead of accepting them (the default:
+    /// insertions kept, deletions dropped, no tags). Applies to plain and
+    /// markdown output; ignored for other formats.
+    pub revisions: bool,
     /// Textless or garbled PDF pages fall back to OCR when `true` (the
     /// default), even if `ocr` is `false`. Set `false` to disable that
     /// fallback (Worker-safe / Vault). Ignored when `ocr` is `true`; no
@@ -296,6 +301,7 @@ impl Default for ExtractOptions {
         Self {
             images: false,
             ocr: false,
+            revisions: false,
             auto_ocr: true,
             max_output_bytes: None,
             strip_text: Vec::new(),
@@ -330,6 +336,7 @@ impl std::fmt::Debug for ExtractOptions {
         f.debug_struct("ExtractOptions")
             .field("images", &self.images)
             .field("ocr", &self.ocr)
+            .field("revisions", &self.revisions)
             .field("auto_ocr", &self.auto_ocr)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("strip_text", &self.strip_text)
@@ -863,6 +870,21 @@ mod tests {
     #[test]
     fn extract_options_default_password_is_none() {
         assert!(ExtractOptions::default().password.is_none());
+    }
+
+    #[test]
+    fn extract_options_revisions_default_off_and_debug_listed() {
+        assert!(!ExtractOptions::default().revisions);
+        let opts = ExtractOptions {
+            revisions: true,
+            ..Default::default()
+        };
+        let debug = format!("{opts:?}");
+        assert!(debug.contains("revisions: true"), "{debug}");
+        assert!(
+            format!("{:?}", ExtractOptions::default()).contains("revisions: false"),
+            "{debug}"
+        );
     }
 
     #[test]
