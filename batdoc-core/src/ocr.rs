@@ -14,11 +14,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Detection model (text regions). 2.4 MB.
-const DETECTION_MODEL_URL: &str =
-    "https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten";
+/// The ocrs S3 key now returns 403. This pinned mirror serves the same bytes.
+const DETECTION_MODEL_URL: &str = "https://huggingface.co/Pieces/ocrs-mirror/resolve/fad3720109ad35b579f6bc6501290d1a2388ad11/text-detection.rten";
 /// Recognition model (text lines). 9.3 MB.
-const RECOGNITION_MODEL_URL: &str =
-    "https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten";
+/// The ocrs S3 key now returns 403. This pinned mirror serves the same bytes.
+const RECOGNITION_MODEL_URL: &str = "https://huggingface.co/Pieces/ocrs-mirror/resolve/fad3720109ad35b579f6bc6501290d1a2388ad11/text-recognition.rten";
 const DETECTION_MODEL_FILE: &str = "text-detection.rten";
 const RECOGNITION_MODEL_FILE: &str = "text-recognition.rten";
 
