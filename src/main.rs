@@ -26,6 +26,8 @@ Options:
   -m, --markdown    Output as markdown (default when terminal detected)
   -i, --images      Embed images as inline base64 data URIs in markdown
       --ocr         OCR embedded images (docx/pptx); textless PDFs already auto-OCR
+      --revisions   Show Word tracked changes in .docx as <ins> and <del>
+                    tags with the author and time, instead of accepting them
       --password SECRET
                     Password for encrypted PDF/Office documents. If omitted
                     and stdin is a terminal, you are prompted without echo.
@@ -54,6 +56,11 @@ For .docx/.pptx, embedded images are OCR'd. PDFs need no flag: any page
 without a text layer is OCR'd automatically — from its embedded images, or
 (if it has none) from a rendered bitmap of the page. Image files (.png/.jpg/
 .gif/.webp/.bmp) are always OCR'd, with or without --ocr.
+
+--revisions renders .docx tracked changes as HTML <ins> and <del> tags with
+datetime and data-author attributes, in document order. Without it, changes
+are shown as accepted: insertions kept, deletions dropped. Plain and
+markdown output both honor the flag.
 
 --strip-text matches against text runs reconstructed along their true
 rotation, so it removes watermarks drawn at an angle (which otherwise
@@ -103,11 +110,15 @@ fn flag_value(args: &[String], i: &mut usize, flag: &str, code: i32) -> String {
     })
 }
 
+// The CLI entry point is a single linear argument parse plus a file loop;
+// splitting it would only spread the option handling across helpers.
+#[allow(clippy::too_many_lines)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = Mode::Auto;
     let mut images = false;
     let mut ocr = false;
+    let mut revisions = false;
     let mut strip_text: Vec<String> = Vec::new();
     let mut strip_watermarks = false;
     let mut password: Option<String> = None;
@@ -125,6 +136,7 @@ fn main() {
             "-m" | "--markdown" => mode = Mode::Markdown,
             "-i" | "--images" => images = true,
             "--ocr" => ocr = true,
+            "--revisions" => revisions = true,
             "--strip-watermarks" => strip_watermarks = true,
             "--password" => password = Some(flag_value(&args, &mut i, "--password", 2)),
             s if s.starts_with("--password=") => {
@@ -200,6 +212,7 @@ fn main() {
             mode,
             images,
             ocr,
+            revisions,
             &strip_text,
             strip_watermarks,
             files.len() > 1 && i > 0,
@@ -223,6 +236,7 @@ fn run(
     mode: Mode,
     images: bool,
     ocr: bool,
+    revisions: bool,
     strip_text: &[String],
     strip_watermarks: bool,
     needs_separator: bool,
@@ -234,6 +248,7 @@ fn run(
     let mut opts = ExtractOptions {
         images,
         ocr,
+        revisions,
         strip_text: strip_text.to_vec(),
         strip_watermarks,
         password,

@@ -22,6 +22,29 @@ pub(crate) trait InlineRun {
     fn italic(&self) -> bool;
     /// The resolved hyperlink URL, if any.
     fn link_url(&self) -> Option<&str>;
+    /// Whether [`text`](Self::text) must additionally be escaped for HTML
+    /// (`&`, `<`, `>`) when rendered.
+    ///
+    /// DOCX runs inside a tracked-change wrapper override this so their text
+    /// stays safe inside the emitted `<ins>`/`<del>` element. Defaults to no
+    /// extra escaping.
+    fn html_escape_text(&self) -> bool {
+        false
+    }
+}
+
+/// Escape `&`, `<`, and `>` for HTML text content.
+pub(crate) fn escape_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Escape markdown inline specials in extracted text: `\` `` ` `` `*` `_`
@@ -129,7 +152,10 @@ pub(crate) fn format_run_inline<R: InlineRun>(run: &R, out: &mut String) {
         return;
     }
 
-    let text = escape_md_inline(run.text());
+    let mut text = escape_md_inline(run.text());
+    if run.html_escape_text() {
+        text = escape_html_text(&text);
+    }
     match (run.bold(), run.italic()) {
         (true, true) => {
             out.push_str("***");
