@@ -201,7 +201,11 @@ fn normalize_zip_path(path: &str) -> String {
     parts.join("/")
 }
 
-pub(crate) type XmlReader<'a> = Reader<std::io::BufReader<zip::read::ZipFile<'a>>>;
+// zip 9 made `ZipFile` generic over the archive's reader, and `ZipArchive` here is
+// `ZipArchive<Cursor<&[u8]>>`, whose reader lifetime is not the `'arc` borrow
+// `open_xml` returns. Erasing to `dyn Read` keeps the alias lifetime-only; the
+// `BufReader` around it means the vtable call is once per buffer, not per byte.
+pub(crate) type XmlReader<'a> = Reader<std::io::BufReader<Box<dyn std::io::Read + 'a>>>;
 
 /// Open a ZIP entry as a streaming `quick_xml` reader.
 pub(crate) fn open_xml<'arc>(
@@ -209,6 +213,7 @@ pub(crate) fn open_xml<'arc>(
     path: &str,
 ) -> crate::error::Result<XmlReader<'arc>> {
     let entry = archive.by_name(path)?;
+    let entry: Box<dyn std::io::Read + 'arc> = Box::new(entry);
     Ok(Reader::from_reader(std::io::BufReader::new(entry)))
 }
 

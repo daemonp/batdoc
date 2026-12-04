@@ -346,13 +346,9 @@ serde_json = "1"
 # and will not borrow the crate's internal test helpers to get one.
 cfb = "0.14"
 
-# Reads the decrypted OOXML payloads in tests/fixture_identity.rs. `docProps/core.xml` is
-# deflated inside the package, so a raw byte scan cannot see the author fields at all --
-# that is exactly how a scan over tests/fixtures/ reports the three Office-written agile
-# fixtures as clean when they are not.
-# `default-features = false`: the default set pulls `time`, which requires rustc 1.88
-# and breaks the MSRV 1.85 job -- and this only ever inflates one deflated entry.
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+# `zip` used to sit here for tests/fixture_identity.rs, which is not vendored in this
+# tree; nothing in the crate references it. Removed rather than bumped to 9, whose
+# rustc floor (1.89) is above this crate's declared 1.85.
 
 # Differential oracle: an independent MIT implementation of the same formats,
 # used to check this crate's output against someone else's reading of the spec.

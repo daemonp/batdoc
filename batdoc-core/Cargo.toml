@@ -28,7 +28,7 @@ quick-xml = "0.37"
 rten = { version = "0.24", default-features = false, optional = true }
 thiserror = "2"
 ureq = { version = "2", optional = true }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Password-protected OOXML decryption (MS-OFFCRYPTO). `crypto-ops` is the
 # decrypt/encrypt half; `classify` (detection) is always present. Pinned to
 # the RC line: the API may change before 0.1.0. Resolved to the vendored fork
@@ -60,6 +60,6 @@ js-sys = { version = "0.3", optional = true }
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 lopdf = { version = "0.42", default-features = false }
-# zip 2.x has no `write` feature (ZipWriter is unconditional); the `deflate`
-# feature union matches the main dependency.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Same major as the main dependency, so one zip rides in the lock instead of two;
+# `deflate` keeps the feature union identical.
+zip = { version = "9", default-features = false, features = ["deflate"] }
