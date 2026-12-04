@@ -1732,8 +1732,8 @@ fn push_note_marker(
 ///
 /// `revision` is the innermost open tracked-change wrapper, if any. Inside a
 /// deletion context both `w:t` and `w:delText` are read: `w:del` carries
-/// `w:delText`, but `w:moveFrom` carries ordinary `w:t` runs (ECMA-376
-/// MoveFromRun). `w:delText` outside a deletion is ignored.
+/// `w:delText`, but `w:moveFrom` carries ordinary `w:t` runs (`ECMA-376`
+/// `MoveFromRun`). `w:delText` outside a deletion is ignored.
 #[allow(clippy::too_many_lines)]
 fn parse_run<R: BufRead>(
     reader: &mut Reader<R>,
