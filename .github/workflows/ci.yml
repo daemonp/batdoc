@@ -55,14 +55,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/batdoc/models
-          key: ocr-models-v1
+          key: ocr-models-v2
 
       - name: Download OCR models
         if: steps.model-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.cache/batdoc/models
-          curl -sfL -o ~/.cache/batdoc/models/text-detection.rten https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten
-          curl -sfL -o ~/.cache/batdoc/models/text-recognition.rten https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten
+          # Same bytes the ocrs S3 keys used to serve. Those keys now return 403.
+          base=https://huggingface.co/Pieces/ocrs-mirror/resolve/fad3720109ad35b579f6bc6501290d1a2388ad11
+          curl -fL --show-error -o ~/.cache/batdoc/models/text-detection.rten "$base/text-detection.rten"
+          curl -fL --show-error -o ~/.cache/batdoc/models/text-recognition.rten "$base/text-recognition.rten"
 
       - name: OCR e2e tests (release mode — ocrs is slow in debug)
         run: cargo test --release -p batdoc-core --test ocr_e2e -- --ignored
