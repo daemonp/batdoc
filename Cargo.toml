@@ -12,7 +12,7 @@ msoffice-crypto = { path = "crates/msoffice-crypto" }
 
 [package]
 name = "batdoc"
-version = "1.8.0"
+version = "1.8.1"
 edition = "2021"
 description = "cat(1) for doc, docx, xls, xlsx, pptx, pdf, and image files (OCR) -- renders to markdown with bat"
 license = "MIT"

@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "batdoc"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "bat",
  "batdoc-core",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "batdoc-core"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "base64",
  "cfb 0.13.0",

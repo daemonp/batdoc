@@ -1,6 +1,6 @@
 [package]
 name = "batdoc-core"
-version = "1.8.0"
+version = "1.8.1"
 edition = "2021"
 description = "Document text extraction library — DOCX, XLSX, PPTX, DOC, XLS, PDF, and image OCR to plain text or Markdown"
 license = "MIT"
