@@ -22,10 +22,10 @@ encoding_rs = "0.8"
 hayro = { version = "0.7", default-features = false, features = ["embed-fonts"], optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
 lopdf = { version = "0.42", default-features = false }
-ocrs = { version = "0.12", default-features = false, optional = true }
+ocrs = { version = "0.14", default-features = false, features = ["rten"], optional = true }
 pdf-extract = "0.10"
 quick-xml = "0.37"
-rten = { version = "0.24", default-features = false, optional = true }
+rten = { version = "0.28", default-features = false, features = ["rten_format"], optional = true }
 thiserror = "2"
 ureq = { version = "2", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }

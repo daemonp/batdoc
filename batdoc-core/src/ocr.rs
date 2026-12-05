@@ -15,6 +15,11 @@ use std::time::Duration;
 
 /// Detection model (text regions). 2.4 MB.
 /// The ocrs S3 key now returns 403. This pinned mirror serves the same bytes.
+///
+/// Both models are `.rten`, loaded via the explicit `rten_format` feature
+/// (rten 0.27 deprecated the format and dropped it from the default set).
+/// These pinned bytes stay until an ONNX host exists that is not the
+/// abandoned S3 bucket.
 const DETECTION_MODEL_URL: &str = "https://huggingface.co/Pieces/ocrs-mirror/resolve/fad3720109ad35b579f6bc6501290d1a2388ad11/text-detection.rten";
 /// Recognition model (text lines). 9.3 MB.
 /// The ocrs S3 key now returns 403. This pinned mirror serves the same bytes.
@@ -249,7 +254,7 @@ pub(crate) struct OcrTextLine {
 }
 
 /// Minimum glyphs for an OCR line to be kept (junk filter replacing the
-/// confidence gate ocrs 0.12 doesn't provide, spec §6).
+/// confidence gate ocrs does not provide, spec §6).
 const MIN_OCR_LINE_CHARS: usize = 2;
 /// Minimum pixel area of an OCR line's bounding box.
 const MIN_OCR_LINE_AREA: u64 = 16;
